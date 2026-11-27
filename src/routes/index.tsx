@@ -30,6 +30,8 @@ import {
 import { sampleBQuestions } from "@/data/ctfl-sample-b";
 import { sampleCQuestions } from "@/data/ctfl-sample-c";
 import { sampleDQuestions } from "@/data/ctfl-sample-d";
+import { practiceT1Questions } from "@/data/ctfl-practice-t1";
+import { practiceT2Questions } from "@/data/ctfl-practice-t2";
 import { answerIsCorrect, createRandomSet, gradeQuiz, OFFICIAL_SET_SIZE } from "@/lib/quiz-engine";
 import {
   ACTIVE_SESSION_STORAGE_KEY,
@@ -39,7 +41,12 @@ import {
   saveAttempt,
   type ProgressData,
 } from "@/lib/progress-store";
-import { readImportedExams, saveImportedExams, type ImportedExam } from "@/lib/exam-import";
+import {
+  readImportedExams,
+  renderableImportedContent,
+  saveImportedExams,
+  type ImportedExam,
+} from "@/lib/exam-import";
 
 type QuizMode = "random" | "official" | "practice";
 type ReviewFilter = "all" | "wrong" | "flagged";
@@ -75,7 +82,57 @@ const officialImportedQuestions: ExamQuestion[] = [
   ...sampleCQuestions,
   ...sampleDQuestions,
 ];
-const allQuestions: ExamQuestion[] = [sampleAQuestions, officialImportedQuestions].flat();
+const practiceSets = [
+  { id: "T1", title: "Thi thử T1", questions: practiceT1Questions },
+  { id: "T2", title: "Thi thử T2", questions: practiceT2Questions },
+];
+const allQuestions: ExamQuestion[] = [
+  ...sampleAQuestions,
+  ...officialImportedQuestions,
+  ...practiceSets.flatMap((set) => set.questions),
+];
+
+function officialSetLetter(value: string) {
+  return value
+    .match(/(?:sample[-_ ]*exam|set|bộ|ctfl)[-_ ]*([b-d])(?:\b|[_-])/i)?.[1]
+    ?.toUpperCase();
+}
+
+function enrichQuestionsWithOfficialFigures(questions: ExamQuestion[], identity: string) {
+  const letter = officialSetLetter(identity);
+  const official =
+    letter === "B"
+      ? sampleBQuestions
+      : letter === "C"
+        ? sampleCQuestions
+        : letter === "D"
+          ? sampleDQuestions
+          : undefined;
+  if (!official) return questions;
+  return questions.map((question) => {
+    if (question.figure || question.figures?.length || /<table\b/i.test(question.stem)) {
+      return question;
+    }
+    const source = official.find((candidate) => candidate.sourceNumber === question.sourceNumber);
+    if (!source) return question;
+    return {
+      ...question,
+      figure: source.figure,
+      figures: source.figures,
+      figureAlt: source.figureAlt,
+    };
+  });
+}
+
+function enrichImportedExamFigures(exam: ImportedExam): ImportedExam {
+  return {
+    ...exam,
+    questions: enrichQuestionsWithOfficialFigures(
+      exam.questions,
+      `${exam.sourceName} ${exam.title}`,
+    ),
+  };
+}
 
 export const Route = createFileRoute("/")({
   head: () => ({
@@ -108,7 +165,7 @@ function Index() {
 
   useEffect(() => {
     setProgress(readProgress(window.localStorage));
-    setImportedExams(readImportedExams(window.localStorage));
+    setImportedExams(readImportedExams(window.localStorage).map(enrichImportedExamFigures));
     const saved = window.localStorage.getItem(ACTIVE_SESSION_STORAGE_KEY);
     if (!saved) return;
     try {
@@ -118,7 +175,13 @@ function Index() {
         Array.isArray(restored.questions) &&
         restored.questions.length > 0
       ) {
-        setSession(restored);
+        setSession({
+          ...restored,
+          questions: enrichQuestionsWithOfficialFigures(
+            restored.questions,
+            restored.title ?? restored.questions[0]?.sourceSet ?? "",
+          ),
+        });
         setNow(Date.now());
       }
     } catch {
@@ -159,9 +222,15 @@ function Index() {
   }, [now, session]);
 
   const startQuiz = (mode: QuizMode, sourceSet?: string, durationOverride?: number | null) => {
-    const pool = sourceSet
-      ? officialImportedQuestions.filter((question) => question.sourceSet === sourceSet)
-      : [...allQuestions, ...importedExams.flatMap((exam) => exam.questions)];
+    const practiceSet = practiceSets.find((set) => set.id === sourceSet);
+    const pool =
+      sourceSet === "A"
+        ? sampleAQuestions
+        : sourceSet
+          ? (practiceSet?.questions ??
+            officialImportedQuestions.filter((question) => question.sourceSet === sourceSet))
+          : [...allQuestions, ...importedExams.flatMap((exam) => exam.questions)];
+    if (pool.length === 0) return;
     const questionCount = OFFICIAL_SET_SIZE;
     const minutes =
       durationOverride !== undefined ? durationOverride : mode === "practice" ? null : 60;
@@ -172,7 +241,9 @@ function Index() {
       id: crypto.randomUUID(),
       startedAt: Date.now(),
       mode,
-      questions: createRandomSet(pool, questionCount),
+      questions: sourceSet
+        ? [...pool].sort((first, second) => first.n - second.n)
+        : createRandomSet(pool, questionCount),
       answers: {},
       flagged: [],
       checked: [],
@@ -180,11 +251,13 @@ function Index() {
       endsAt: minutes === null ? null : Date.now() + minutes * 60_000,
       submitted: false,
       passingPercentage: 65,
-      title: sourceSet
-        ? `ISTQB CTFL Sample Exam Set ${sourceSet}`
-        : mode === "practice"
-          ? "Luyện tập ngẫu nhiên"
-          : "Đề thi ngẫu nhiên từ tất cả bộ đề",
+      title:
+        practiceSet?.title ??
+        (sourceSet
+          ? `ISTQB CTFL Sample Exam Set ${sourceSet}`
+          : mode === "practice"
+            ? "Luyện tập ngẫu nhiên"
+            : "Đề thi ngẫu nhiên từ tất cả bộ đề"),
       durationMinutes: minutes,
     });
     window.scrollTo({ top: 0, behavior: "smooth" });
@@ -196,6 +269,7 @@ function Index() {
     minutes: number | null,
     passingPercentage = 65,
     title?: string,
+    randomize = true,
   ) => {
     if (questions.length === 0) return;
     const startedAt = Date.now();
@@ -205,7 +279,9 @@ function Index() {
       id: crypto.randomUUID(),
       startedAt,
       mode,
-      questions: createRandomSet(questions, questions.length),
+      questions: randomize
+        ? createRandomSet(questions, questions.length)
+        : [...questions].sort((first, second) => first.n - second.n),
       answers: {},
       flagged: [],
       checked: [],
@@ -220,8 +296,8 @@ function Index() {
   };
 
   const saveImportedExam = (exam: ImportedExam) => {
+    exam = enrichImportedExamFigures(exam);
     const duplicate = importedExams.some((item) => item.id === exam.id);
-    if (duplicate && !window.confirm("Tài liệu này đã được import. Tạo một phiên bản mới?")) return;
     const versionedExam = duplicate ? { ...exam, id: `${exam.id}-${crypto.randomUUID()}` } : exam;
     const base =
       Math.max(
@@ -394,6 +470,7 @@ function Index() {
               exam.durationMinutes,
               exam.passingPercentage,
               exam.title,
+              false,
             )
           }
           onDelete={deleteImportedExam}
@@ -685,14 +762,12 @@ function LegacyHomeScreen({
         <div className="welcome-copy">
           <p className="eyebrow">ISTQB® · FOUNDATION LEVEL · V4.0.1</p>
           <h1>CTFL Practice</h1>
-          <p>
-            Luyện thi với bốn bộ đề mẫu chính thức Set A–D, có đáp án và giải thích từng lựa chọn.
-          </p>
+          <p>Luyện thi với bốn bộ đề mẫu ISTQB Set A–D và hai đề thi thử tiếng Việt T1–T2.</p>
         </div>
-        <div className="question-count-mark" aria-label="160 câu hỏi">
+        <div className="question-count-mark" aria-label={`${allQuestions.length} câu hỏi`}>
           <BookOpenCheck aria-hidden="true" />
-          <strong>160</strong>
-          <span>câu chính thức</span>
+          <strong>{allQuestions.length}</strong>
+          <span>câu có sẵn</span>
         </div>
       </section>
 
@@ -807,7 +882,7 @@ function LegacyHomeScreen({
             <p className="eyebrow">BẮT ĐẦU</p>
             <h2 id="mode-title">Chọn cách luyện</h2>
           </div>
-          <span className="pool-count">160 câu đã đối chiếu đáp án</span>
+          <span className="pool-count">{allQuestions.length} câu đã đối chiếu đáp án</span>
         </div>
 
         <div className="mode-grid">
@@ -931,7 +1006,7 @@ function AppFrame({
             </span>
           </div>
           <span className="verified-label">
-            <Check aria-hidden="true" /> Đáp án đã đối chiếu nguồn chính thức
+            <Check aria-hidden="true" /> Đáp án đã đối chiếu tài liệu nguồn
           </span>
         </div>
       </header>
@@ -952,8 +1027,8 @@ function AppFrame({
       )}
       <main className="page-content">{children}</main>
       <footer className="site-footer">
-        Nguồn ISTQB® CTFL v4.0 Sample Exam Set A–D. Set A hiển thị tiếng Việt; Set B–D giữ nguyên
-        tiếng Anh từ tài liệu gốc.
+        Nguồn ISTQB® CTFL v4.0 Sample Exam Set A–D và đề thi thử tiếng Việt T1–T2 do người dùng cung
+        cấp.
       </footer>
     </div>
   );
@@ -970,8 +1045,7 @@ function SourcePanel() {
           án cả 40 câu đã được so khớp với PDF chính thức.
         </p>
         <p className="source-limit">
-          Ngân hàng có bốn bộ đề mẫu ISTQB Set A–D. Set A có bản tiếng Việt, Set B–D dùng bản tiếng
-          Anh.
+          Ngân hàng có bốn bộ đề mẫu ISTQB Set A–D và hai đề luyện tập tiếng Việt T1–T2.
         </p>
       </div>
       <div className="source-links">
@@ -1001,6 +1075,9 @@ function ExamBank({
   const official = examSourceCatalog.filter((source) =>
     source.title.toLowerCase().includes(search.toLowerCase()),
   );
+  const practice = practiceSets.filter((set) =>
+    set.title.toLowerCase().includes(search.toLowerCase()),
+  );
   const imported = importedExams.filter((exam) =>
     exam.title.toLowerCase().includes(search.toLowerCase()),
   );
@@ -1009,7 +1086,10 @@ function ExamBank({
       <div className="section-heading">
         <div>
           <p className="eyebrow">NGÂN HÀNG ĐỀ THI</p>
-          <h1>4 bộ chính thức · {importedExams.length} bộ đã import</h1>
+          <h1>
+            {examSourceCatalog.length} bộ chính thức · {practiceSets.length} bộ luyện tập ·{" "}
+            {importedExams.length} bộ đã import
+          </h1>
         </div>
       </div>
       <input
@@ -1020,18 +1100,26 @@ function ExamBank({
         aria-label="Tìm bộ đề"
       />
       <div className="bank-list">
-        {official.map((source, index) => (
+        {official.map((source) => (
           <article className="bank-card" key={source.id}>
             <div>
               <p className="eyebrow">OFFICIAL · CTFL {source.syllabus}</p>
               <h2>Sample Exam Set {source.id.slice(-1).toUpperCase()}</h2>
               <p>40 câu · 60 phút · Đạt từ 26/40 · v{source.version}</p>
             </div>
-            <Button
-              onClick={() =>
-                onStartOfficial(index === 0 ? undefined : source.id.slice(-1).toUpperCase())
-              }
-            >
+            <Button onClick={() => onStartOfficial(source.id.slice(-1).toUpperCase())}>
+              Bắt đầu thi <ArrowRight />
+            </Button>
+          </article>
+        ))}
+        {practice.map((set) => (
+          <article className="bank-card" key={set.id}>
+            <div>
+              <p className="eyebrow">ĐỀ LUYỆN TẬP · TIẾNG VIỆT</p>
+              <h2>{set.title}</h2>
+              <p>{set.questions.length} câu · 60 phút · Đạt từ 26/40</p>
+            </div>
+            <Button onClick={() => onStartOfficial(set.id)}>
               Bắt đầu thi <ArrowRight />
             </Button>
           </article>
@@ -1056,7 +1144,7 @@ function ExamBank({
             </div>
           </article>
         ))}
-        {official.length + imported.length === 0 && (
+        {official.length + practice.length + imported.length === 0 && (
           <p className="empty-review">Không tìm thấy bộ đề phù hợp.</p>
         )}
       </div>
@@ -1353,7 +1441,7 @@ function QuestionContent({ question }: { question: ExamQuestion }) {
 
   return (
     <div className="question-content rich-copy">
-      <div dangerouslySetInnerHTML={{ __html: parts[0] ?? "" }} />
+      <div dangerouslySetInnerHTML={{ __html: renderableImportedContent(parts[0] ?? "") }} />
       {question.sourceSet && question.sourcePage && /^[BCD]$/.test(question.sourceSet) && (
         <a
           className="underline"
@@ -1361,14 +1449,30 @@ function QuestionContent({ question }: { question: ExamQuestion }) {
           target="_blank"
           rel="noreferrer"
         >
-          Xem câu {question.sourceNumber} trong PDF gốc (bảng và hình minh họa)
+          {question.figure || question.figures?.length
+            ? `Xem câu ${question.sourceNumber} trong tài liệu gốc`
+            : "Xem tài liệu gốc"}
         </a>
       )}
       {parts.length > 1 && (
         <>
           <StateDiagram />
-          <div dangerouslySetInnerHTML={{ __html: parts.slice(1).join("[[STD]]") }} />
+          <div
+            dangerouslySetInnerHTML={{
+              __html: renderableImportedContent(parts.slice(1).join("[[STD]]")),
+            }}
+          />
         </>
+      )}
+      {[...(question.figure ? [question.figure] : []), ...(question.figures ?? [])].map(
+        (figure, index) => (
+          <figure className="question-figure" key={`${figure.slice(0, 40)}-${index}`}>
+            <img
+              src={figure}
+              alt={question.figureAlt ?? `Hình minh họa ${index + 1} của câu hỏi`}
+            />
+          </figure>
+        ),
       )}
     </div>
   );
@@ -1501,7 +1605,10 @@ function ChoiceList({
             aria-pressed={isSelected}
           >
             <span className="choice-letter">{key.toUpperCase()}</span>
-            <span className="choice-text">{text}</span>
+            <span
+              className="choice-text rich-copy"
+              dangerouslySetInnerHTML={{ __html: renderableImportedContent(text) }}
+            />
             {reveal && isCorrect && <Check className="choice-mark" aria-label="Đáp án đúng" />}
           </Button>
         );
@@ -1528,12 +1635,16 @@ function AnswerExplanation({
         <span>Đáp án: {question.ans.join(", ").toUpperCase()}</span>
       </p>
       {question.pre && (
-        <div className="rich-copy" dangerouslySetInnerHTML={{ __html: question.pre }} />
+        <div
+          className="rich-copy"
+          dangerouslySetInnerHTML={{ __html: renderableImportedContent(question.pre) }}
+        />
       )}
       {Object.entries(question.ex).map(([key, text]) => (
-        <p key={key} className="explanation-option">
-          <strong>{key.toUpperCase()})</strong> <span dangerouslySetInnerHTML={{ __html: text }} />
-        </p>
+        <div key={key} className="explanation-option rich-copy">
+          <strong>{key.toUpperCase()})</strong>{" "}
+          <span dangerouslySetInnerHTML={{ __html: renderableImportedContent(text) }} />
+        </div>
       ))}
       <p className="learning-objective">
         Mục tiêu học tập: {question.lo} · {question.k}
